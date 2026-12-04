@@ -9,6 +9,7 @@
 """
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -44,18 +45,7 @@ def _trim(text, limit=SNIPPET_CHARS):
     return text if len(text) <= limit else text[:limit].rstrip() + "..."
 
 
-def _bing(query, count, ctx):
-    url = "https://www.bing.com/search?" + urllib.parse.urlencode(
-        {"q": query, "count": str(count), "setlang": "zh-hans"})
-    ctype, raw, final = net.http_get(url, ctx, max_bytes=2 << 20,
-                                     timeout=net.cfg_int(ctx, "SEARCH_TIMEOUT", 20),
-                                     headers={"Accept": "text/html,application/xhtml+xml"})
-    page = net.decode_body(raw, ctype)
-    # bing 对"日期 + 中文词"这类查询有时回 200 但正文是空的（bot 判定），
-    # 解析自然是 0 块。这里当成失败抛出去，让上层走"简化重搜"而不是静默 0 命中。
-    if len(page.strip()) < 2000:
-        raise RuntimeError("empty result page (%d chars), engine refused the query"
-                           % len(page.strip()))
+def _parse_bing(page, final, count):
     items = []
     for block in re.findall(r'<li class="b_algo".*?</li>', page, re.S):
         m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
@@ -77,6 +67,39 @@ def _bing(query, count, ctx):
         if len(items) >= count:
             break
     return items
+
+
+def _bing(query, count, ctx):
+    """bing 会瞬时限流：同一查询回 200 但空页。换域名隔一会儿再试一次。
+
+    实测同一分钟连打 5 次 `天津天气` 全部正常 10 条，说明不是查询本身没结果，
+    而是偶发的 bot 判定——这种失败不该让模型看到 "0 hit"。
+    """
+    last_err = None
+    for attempt in range(2):
+        host = "www.bing.com" if attempt == 0 else "cn.bing.com"
+        url = "https://%s/search?%s" % (host, urllib.parse.urlencode(
+            {"q": query, "count": str(count), "setlang": "zh-hans"}))
+        try:
+            ctype, raw, final = net.http_get(url, ctx, max_bytes=2 << 20,
+                                             timeout=net.cfg_int(ctx, "SEARCH_TIMEOUT", 20),
+                                             headers={"Accept": "text/html,application/xhtml+xml"})
+        except Exception as e:
+            last_err = e
+            time.sleep(0.6)
+            continue
+        page = net.decode_body(raw, ctype)
+        if len(page.strip()) < 2000:
+            last_err = RuntimeError("empty result page (%d chars) from %s"
+                                    % (len(page.strip()), host))
+            time.sleep(0.6)
+            continue
+        items = _parse_bing(page, final, count)
+        if items:
+            return items
+        last_err = RuntimeError("0 blocks parsed from %s" % host)
+        time.sleep(0.6)
+    raise last_err or RuntimeError("bing returned nothing")
 
 
 def _tavily(query, count, ctx):

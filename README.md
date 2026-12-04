@@ -117,7 +117,8 @@ llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提
 也可切 `tavily` / `bocha` / `serper`（填 `SEARCH_API_KEY`，留空则读环境变量），
 或 `searxng`（填 `SEARXNG_URL` 指向自建实例）。
 免密钥的 `bing` 有已知短板：遇到"生僻实体 + 限定词"（如 `RK3568 nginx 配置`）会退化成
-只认第一个实体、把后面的限定词全丢掉；此时输出里的"低相关"提示就是让你换词或换 provider，
+只认第一个实体、把后面的限定词全丢掉；偶发还会回 200 空页（bot 判定），代码里会换
+`cn.bing.com` 隔 0.6 秒重试一次。输出里的"低相关"提示就是让你换词或换 provider，
 想要稳定的中文结果，还是配一个 key（`bocha` / `tavily`）更省事。
 
 搜索和抓页都有超时与字节上限（`SEARCH_TIMEOUT` / `WEB_FETCH_MAX_BYTES`），
