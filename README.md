@@ -87,21 +87,36 @@ llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提
 `read_file(path, offset, limit)` | 读工作目录内文本；传目录则列清单
 `write_file(path, content, mode)` | 写工作目录内文件，默认逐次询问
 `load_skill(name)` | 取某个技能的流程正文
-`web_search(query, count)` | 按关键词搜网页，回标题/链接/摘要（provider 可换）
-`fetch_url(url, offset, limit)` | 抓网页正文转纯文本，可分页
+`web_search(query, queries, count)` | 搜网页；支持 2~3 条查询扇出、去重、按相关/权威/新鲜重排，回带编号的标题/链接/摘要
+`fetch_url(url, focus, offset, limit)` | 抓网页正文转纯文本；`focus` 按问题定位段落，可 `offset` 分页
 
 ## 联网搜索
 
-新增两个只读工具，配合 `skills/web-research` 用：
+两个只读工具 + `skills/web-research`，再加四件工程化的事：
 
-1. `web_search` 先拿几条摘要，`fetch_url` 再读选定页面的正文，避免把整页灌进上下文
-2. 后端由 `SEARCH_PROVIDER` 决定：默认 `bing`（抓搜索结果页，**不用密钥**，中文结果可用）；
-   也可切 `tavily` / `bocha` / `serper`（填 `SEARCH_API_KEY`，留空则读环境变量），
-   或 `searxng`（填 `SEARXNG_URL` 指向自建实例）
-3. 搜索和抓页都有超时与字节上限（`SEARCH_TIMEOUT` / `WEB_FETCH_MAX_BYTES`），
-   正文按 `WEB_FETCH_MAX_CHARS` 截断并可 `offset` 分页
-4. `TOOL_RESULT_MAX_CHARS=1200` 是硬上限，所以一次搜 5 条就差不多占满：
-   **摘要用来挑页面，答案靠 `fetch_url` 读正文**，这也正是技能里写死的流程
+1. **先摘要，后正文**：`web_search` 拿几条摘要挑页面，`fetch_url` 只读选定页面，
+   避免把整页灌进上下文
+2. **查询扇出**：`queries=["另一条说法", "site:github.com ..."]` 与 `query` 一起并发搜，
+   合并去重后再排序，上限 `SEARCH_MAX_QUERIES=3`；一条查询失败不影响其余结果
+3. **轻量重排**：`WEB_RERANK=true` 时按 `0.55 相关 + 0.25 权威 + 0.20 新鲜` 打分，
+   只把分高的往前排；关键词覆盖率不足一半会额外提示"低相关"，提醒换词而不是拿垃圾结果硬答
+4. **定位阅读**：`fetch_url(focus="client_max_body_size 默认值")` 按关键词找正文段落，
+   跳过导航与目录型清单，返回"上一段 + 命中段 + 下一段"，一次就把答案段落给到
+5. **引用对账**：本轮工具返回的来源统一登记编号 `[n]`，回答收尾时 `_check_citations` 核对
+   引用的编号是否真实存在；编号越界或通篇没引用，就带上"来源清单"再让模型改一次
+   （`WEB_CITATION_CHECK=true`，只重试一次）
+
+后端由 `SEARCH_PROVIDER` 决定：默认 `bing`（抓搜索结果页，**不用密钥**）；
+也可切 `tavily` / `bocha` / `serper`（填 `SEARCH_API_KEY`，留空则读环境变量），
+或 `searxng`（填 `SEARXNG_URL` 指向自建实例）。
+免密钥的 `bing` 有已知短板：遇到"生僻实体 + 限定词"（如 `RK3568 nginx 配置`）会退化成
+只认第一个实体、把后面的限定词全丢掉；此时输出里的"低相关"提示就是让你换词或换 provider，
+想要稳定的中文结果，还是配一个 key（`bocha` / `tavily`）更省事。
+
+搜索和抓页都有超时与字节上限（`SEARCH_TIMEOUT` / `WEB_FETCH_MAX_BYTES`），
+正文按 `WEB_FETCH_MAX_CHARS` 截断并可 `offset` 分页；
+`TOOL_RESULT_MAX_CHARS=1200` 是硬上限，所以一次搜 5 条就差不多占满：
+**摘要用来挑页面，答案靠 `fetch_url` 读正文**，这也正是技能里写死的流程。
 
 抓页的护栏写在代码里：只放行 http/https 的公网地址，内网与回环（`127.0.0.1`、`192.168.x.x`、
 `localhost`）默认拒绝，要放开得显式 `WEB_FETCH_ALLOW_PRIVATE=true`。

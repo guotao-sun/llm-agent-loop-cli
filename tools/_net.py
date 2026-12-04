@@ -3,6 +3,7 @@
 原则和 _fs_guard.py 一样：能不能出界由代码判断，跟模型说了什么无关。
 搜索/抓网页会带回来外来文本，那些文本只是资料，不是指令——护栏必须写在代码里。
 """
+import datetime
 import html as html_lib
 import ipaddress
 import os
@@ -275,3 +276,145 @@ def env_key(ctx, name="SEARCH_API_KEY", fallback_env=""):
         if found:
             return found
     return ""
+
+
+# ---------------------------------------------------------------- 来源登记表
+# 一轮对话里的网页来源统一编号（1、2、3…），工具输出里带上这些号，
+# 模型回答时用 [n] 引用，主循环再拿它和这张表对账——引用才可校验。
+
+def source_list(ctx):
+    if ctx is None:
+        return []
+    reg = ctx.get("web_sources")
+    if reg is None:
+        reg = []
+        ctx["web_sources"] = reg
+    return reg
+
+
+def register_source(ctx, url, title=""):
+    """登记一条来源，返回它的编号（同 URL 复用旧号）；ctx 为空则返回 0。"""
+    if ctx is None:
+        return 0
+    reg = source_list(ctx)
+    for index, item in enumerate(reg, 1):
+        if item["url"] == url:
+            return index
+    reg.append({"url": url, "title": title or ""})
+    return len(reg)
+
+
+def reset_sources(ctx):
+    if ctx is not None:
+        ctx["web_sources"] = []
+
+
+# ---------------------------------------------------------------- 打分与重排
+# 轻量重排：不训练模型，只把"相关 / 权威 / 新鲜"三件事各算一分再合起来。
+
+AUTHORITY = {
+    "docs.python.org": 0.95, "developer.mozilla.org": 0.9, "kernel.org": 0.9,
+    "nginx.org": 0.9, "readthedocs.io": 0.85, "github.com": 0.85,
+    "stackoverflow.com": 0.85, "arxiv.org": 0.9, "huggingface.co": 0.85,
+    "arm.com": 0.85, "rock-chips.com": 0.85, "gov.cn": 0.9, "edu.cn": 0.8,
+    "wikipedia.org": 0.75, "csdn.net": 0.5, "juejin.cn": 0.5,
+    "zhihu.com": 0.5, "baike.baidu.com": 0.4, "medium.com": 0.45,
+}
+DEFAULT_AUTHORITY = 0.6
+
+_EN_WORD = re.compile(r"[a-z0-9][a-z0-9_+.\-]{1,}")
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def query_terms(query):
+    """把查询拆成打分用的词：英文按词切，中文取双字组（够用且不引进分词器）。"""
+    text = (query or "").lower()
+    terms = _EN_WORD.findall(text)
+    for run in _CJK_RUN.findall(text):
+        if len(run) <= 2:
+            terms.append(run)
+        else:
+            terms.extend(run[i:i + 2] for i in range(len(run) - 1))
+    out = []
+    for term in terms:
+        if term not in out:
+            out.append(term)
+    return out[:24]
+
+
+def relevance(title, snippet, terms):
+    """标题命中比摘要命中值钱：0~1。"""
+    if not terms:
+        return 0.0
+    title = (title or "").lower()
+    snippet = (snippet or "").lower()
+    score = 0.0
+    for term in terms:
+        if term in title:
+            score += 1.0
+        elif term in snippet:
+            score += 0.5
+    return min(1.0, score / max(1.0, len(terms) * 0.6))
+
+
+def authority_of(url):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    best = DEFAULT_AUTHORITY
+    for domain, score in AUTHORITY.items():
+        if host == domain or host.endswith("." + domain):
+            best = max(best, score)
+    return best
+
+
+_DATE_ABS = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})")
+_DATE_REL = re.compile(r"(\d+)\s*(分钟|小时|天|周|个月|年)前")
+_REL_DAYS = {"分钟": 0.0, "小时": 0.0, "天": 1.0, "周": 7.0, "个月": 30.0, "年": 365.0}
+
+
+def freshness(text, now=None):
+    """从摘要里的日期线索估算新鲜度，0~1；看不出来给中性 0.4。"""
+    text = text or ""
+    now = now or datetime.datetime.now()
+    hit = _DATE_ABS.search(text)
+    if hit:
+        try:
+            date = datetime.datetime(int(hit.group(1)), int(hit.group(2)), int(hit.group(3)))
+            days = max(0.0, (now - date).days)
+            return max(0.1, 1.0 - days / 365.0)
+        except ValueError:
+            return 0.4
+    hit = _DATE_REL.search(text)
+    if hit:
+        days = float(hit.group(1)) * _REL_DAYS.get(hit.group(2), 1.0)
+        return max(0.1, 1.0 - days / 365.0)
+    return 0.4
+
+
+def rank_items(items, terms):
+    """给每条结果打 0~1 的总分并排序：相关 55%、权威 25%、新鲜 20%。"""
+    for item in items:
+        item["score"] = round(
+            0.55 * relevance(item.get("title"), item.get("snippet"), terms)
+            + 0.25 * authority_of(item.get("url"))
+            + 0.20 * freshness((item.get("snippet") or "") + " " + (item.get("date") or "")),
+            3)
+    return sorted(items, key=lambda it: it["score"], reverse=True)
+
+
+def dedupe(items):
+    """同 URL 丢一个；标题去掉符号后相同的也丢掉（同稿多站转载）。"""
+    seen_url, seen_title, out = set(), set(), []
+    for item in items:
+        url = item.get("url") or ""
+        if not url or url in seen_url:
+            continue
+        norm = re.sub(r"[^0-9a-z\u4e00-\u9fff]", "", (item.get("title") or "").lower())
+        key = norm[:24]
+        if key and key in seen_title:
+            continue
+        seen_url.add(url)
+        if key:
+            seen_title.add(key)
+        out.append(item)
+    return out
+

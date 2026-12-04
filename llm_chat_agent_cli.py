@@ -156,6 +156,10 @@ SEARCH_API_KEY_ENV=WEB_SEARCH_API_KEY
 SEARXNG_URL=
 # 一次返回几条：TOOL_RESULT_MAX_CHARS 只有 1200，5 条差不多占满
 SEARCH_COUNT=5
+# 一次扇出最多几条查询（2~3 条比较合适：不同措辞 / 中英各一条 / site: 限定）
+SEARCH_MAX_QUERIES=3
+# 结果重排：开=按"相关 55% + 权威 25% + 新鲜 20%"打分，只把能用的留给模型
+WEB_RERANK=true
 # 搜索请求超时（秒）
 SEARCH_TIMEOUT=20
 # 抓网页：正文上限（字符）、下载上限（字节）、超时（秒）
@@ -166,6 +170,8 @@ WEB_FETCH_TIMEOUT=20
 WEB_FETCH_ALLOW_PRIVATE=false
 # TLS 证书校验：默认开着；公司代理/自签证书环境可改 true 放行（有中间人风险，自己判断）
 WEB_TLS_INSECURE=false
+# 引用对账：本轮用过网页工具时，核对回答里的 [n] 是否指向真实来源；对不上就重写一次
+WEB_CITATION_CHECK=true
 """
 
 # ---------------------------------------------------------------- 配置
@@ -239,12 +245,15 @@ NEW_KEYS = [
     ("SEARCH_API_KEY_ENV", "WEB_SEARCH_API_KEY", "读环境变量时的变量名"),
     ("SEARXNG_URL", "", "provider=searxng 时的实例地址"),
     ("SEARCH_COUNT", "5", "一次搜索返回几条结果"),
+    ("SEARCH_MAX_QUERIES", "3", "一次扇出最多几条查询"),
+    ("WEB_RERANK", "true", "是否按相关/权威/新鲜重排搜索结果"),
     ("SEARCH_TIMEOUT", "20", "搜索请求超时（秒）"),
     ("WEB_FETCH_MAX_CHARS", "20000", "抓页正文上限（字符）"),
     ("WEB_FETCH_MAX_BYTES", "524288", "抓页下载上限（字节）"),
     ("WEB_FETCH_TIMEOUT", "20", "抓页超时（秒）"),
     ("WEB_FETCH_ALLOW_PRIVATE", "false", "是否允许抓内网/回环地址（默认 false）"),
     ("WEB_TLS_INSECURE", "false", "TLS 证书校验；代理/自签环境才需要设 true"),
+    ("WEB_CITATION_CHECK", "true", "回答里的引用编号对不上就重写一次"),
 ]
 
 
@@ -1226,6 +1235,7 @@ class Chat(object):
         counts = dict(REQ_COUNT)
         self.last_trace = []
         self.last_steps = 0
+        self.tool_ctx["web_sources"] = []   # 本轮网页来源表，编号从 1 开始，收尾时用来对账
         saved = 0
         profile_dirty = False        # 本轮工具改过档案？下一步请求前要重算 system
         text = ""
@@ -1323,6 +1333,13 @@ class Chat(object):
 
         print("[reply] %d step(s), %d tool call(s)" % (self.last_steps, len(self.last_trace)))
 
+        # 引用对账：本轮用过网页工具，就把回答里的 [n] 和来源表核一遍。
+        # 编号不存在 / 通篇没标注 → 补一次纠错请求；只重试一次，不和模型拉锯。
+        if stop_reason == "answer" and cfg_bool(self.cfg, "WEB_CITATION_CHECK", True):
+            text, fixed = self._check_citations(text, msgs)
+            if fixed:
+                stop_reason = "answer-cite-fixed"
+
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": text})
         self.history = self.history[-self.max_history:]
@@ -1342,6 +1359,56 @@ class Chat(object):
             print("[learn] skipped, turn stopped early (%s)" % stop_reason)
 
         self._report_requests(counts)
+
+    def _check_citations(self, text, msgs):
+        """把回答里的 [n] 和本轮来源表对一遍，对不上就重写一次。
+
+        大厂靠 groundingSupports 做"句子区间 → 来源"的映射；这里用最便宜的办法近似：
+        工具输出带编号 → 模型照抄编号 → 收尾核对编号是否真实存在。
+        返回 (最终文本, 是否重写过)。
+        """
+        sources = (self.tool_ctx.get("web_sources") or [])
+        if not sources or not text:
+            return text, False
+        ids = [int(n) for n in re.findall(r"\[(\d+)\]", text)]
+        bad = sorted(set(n for n in ids if n < 1 or n > len(sources)))
+        if ids and not bad:
+            print("[cite] %d 处引用全部对得上（来源 %d 条）" % (len(ids), len(sources)))
+            return text, False
+
+        why = ("引用了不存在的编号 %s" % bad) if bad else "通篇没有标注引用"
+        listing = "\n".join("%d. %s — %s" % (i, item["title"] or "(no title)", item["url"])
+                            for i, item in enumerate(sources, 1))
+        fix = ("【引用校验未通过】%s。本轮真实来源编号只有 1~%d：\n%s\n\n"
+               "请重写回答：凡是依赖网页内容的话，句末用 [n] 标注来源编号；"
+               "对不上编号的断言直接删掉。只依据上面这些来源，不要新增引用编号。"
+               % (why, len(sources), listing))
+        body = {
+            "model": self.model,
+            "messages": msgs + [{"role": "assistant", "content": text},
+                                {"role": "user", "content": fix}],
+            "temperature": float(cfg_get(self.cfg, "TEMPERATURE", "0.7")),
+            "max_tokens": int(cfg_get(self.cfg, "MAX_TOKENS", "1024")),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        print("[cite] %s，重写一次" % why)
+        count_req("CHAT")
+        start = time.time()
+        try:
+            new_text, _tcs = self._stream_step(body)
+        except Exception as e:
+            print("[cite] rewrite failed: %s: %s" % (type(e).__name__, e))
+            return text, False
+        new_text = (new_text or "").strip()
+        if not new_text:
+            print("[cite] rewrite returned empty, keep original")
+            return text, False
+        again = [int(n) for n in re.findall(r"\[(\d+)\]", new_text)]
+        left = sorted(set(n for n in again if n < 1 or n > len(sources)))
+        print("[cite] %.2f s, rewritten %d chars, 剩余无效编号: %s"
+              % (time.time() - start, len(new_text), left or "无"))
+        return new_text, True
 
     def _refresh_agent_system(self, msgs, recall):
         """Agent 轮内写过档案时，重算并替换 system。
