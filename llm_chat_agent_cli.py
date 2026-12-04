@@ -158,6 +158,10 @@ SEARXNG_URL=
 SEARCH_COUNT=5
 # 一次扇出最多几条查询（2~3 条比较合适：不同措辞 / 中英各一条 / site: 限定）
 SEARCH_MAX_QUERIES=3
+# 0 命中时自动去掉日期/时间词（今天、2026年12月4日…）再搜一次
+SEARCH_AUTO_SIMPLIFY=true
+# system 里写死一句联网纪律：时效性问题先搜再答，避免小模型直接说"无法访问"
+WEB_TOOL_HINT=true
 # 结果重排：开=按"相关 55% + 权威 25% + 新鲜 20%"打分，只把能用的留给模型
 WEB_RERANK=true
 # 搜索请求超时（秒）
@@ -246,6 +250,8 @@ NEW_KEYS = [
     ("SEARXNG_URL", "", "provider=searxng 时的实例地址"),
     ("SEARCH_COUNT", "5", "一次搜索返回几条结果"),
     ("SEARCH_MAX_QUERIES", "3", "一次扇出最多几条查询"),
+    ("SEARCH_AUTO_SIMPLIFY", "true", "0 命中时自动去掉日期/时间词再搜一次"),
+    ("WEB_TOOL_HINT", "true", "system 里写死一句联网纪律：时效性问题先搜再答"),
     ("WEB_RERANK", "true", "是否按相关/权威/新鲜重排搜索结果"),
     ("SEARCH_TIMEOUT", "20", "搜索请求超时（秒）"),
     ("WEB_FETCH_MAX_CHARS", "20000", "抓页正文上限（字符）"),
@@ -1086,6 +1092,17 @@ class Chat(object):
         if recall and self.agent_mode and self.tools:
             parts.append("【召回状态】本轮已自动检索并注入历史片段（见本轮 user 里的"
                          "【历史片段参考】）。除非还需要更早的细节，不要再调 recall_archive 重复检索。")
+        # 联网纪律：小模型不会自己想到"先搜"，不写死这句就会直接答"无法访问网络"。
+        # 只在真的装了 web_search 工具时加，没装就不提，免得说了做不到。
+        if self.agent_mode and self.tools and cfg_bool(self.cfg, "WEB_TOOL_HINT", True):
+            names = [t.get("function", {}).get("name") for t in self.tools]
+            if "web_search" in names:
+                parts.append(
+                    "【联网纪律】会变的事实（今天/现在/最新、天气、价格、新闻、版本号、政策）"
+                    "第 1 步就调 web_search，不要凭印象答，也不要说“无法访问网络/未来”——"
+                    "你手上有这个工具。返回 0 条时按提示换关键词再搜一次（最多两次），"
+                    "仍然 0 条才如实说“没搜到”。要细节再调 fetch_url(url, focus=问题关键词) 读正文，"
+                    "回答里用工具给出的 [n] 标来源。")
         return "\n\n".join(parts)
 
     def assemble_context(self, user_text):

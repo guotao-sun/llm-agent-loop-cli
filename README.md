@@ -105,6 +105,12 @@ llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提
 5. **引用对账**：本轮工具返回的来源统一登记编号 `[n]`，回答收尾时 `_check_citations` 核对
    引用的编号是否真实存在；编号越界或通篇没引用，就带上"来源清单"再让模型改一次
    （`WEB_CITATION_CHECK=true`，只重试一次）
+6. **兜底补搜**：0 命中、或命中了但关键词覆盖不到一半（bing 常把限定词丢掉、只认第一个实体，
+   于是"2026年12月4日 天津 天气"回一堆 2026 年大事），自动去掉日期与"今天/最新"这类词再搜一次，
+   合并后重新打分（`SEARCH_AUTO_SIMPLIFY=true`）
+7. **联网纪律**：`agent` 模式下 system 里写死一段：时效性事实第 1 步就搜、0 条换词再搜
+   （最多两次）、不许说"无法访问网络/未来"。只在真的装了 `web_search` 时注入，
+   关掉用 `WEB_TOOL_HINT=false`
 
 后端由 `SEARCH_PROVIDER` 决定：默认 `bing`（抓搜索结果页，**不用密钥**）；
 也可切 `tavily` / `bocha` / `serper`（填 `SEARCH_API_KEY`，留空则读环境变量），

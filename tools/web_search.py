@@ -51,6 +51,11 @@ def _bing(query, count, ctx):
                                      timeout=net.cfg_int(ctx, "SEARCH_TIMEOUT", 20),
                                      headers={"Accept": "text/html,application/xhtml+xml"})
     page = net.decode_body(raw, ctype)
+    # bing 对"日期 + 中文词"这类查询有时回 200 但正文是空的（bot 判定），
+    # 解析自然是 0 块。这里当成失败抛出去，让上层走"简化重搜"而不是静默 0 命中。
+    if len(page.strip()) < 2000:
+        raise RuntimeError("empty result page (%d chars), engine refused the query"
+                           % len(page.strip()))
     items = []
     for block in re.findall(r'<li class="b_algo".*?</li>', page, re.S):
         m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
@@ -137,6 +142,31 @@ def _searxng(query, count, ctx):
 PROVIDERS = {"bing": _bing, "tavily": _tavily, "bocha": _bocha,
              "serper": _serper, "searxng": _searxng}
 
+# "2026年12月4日 天津 天气" 这种查询在 bing 上会被判 bot、返回空页；
+# 把日期和"今天/最新"这类词去掉，往往立刻能搜到。代码兜底，不靠模型自己想起来。
+DATE_PAT = re.compile(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d{1,2}-\d{1,2}"
+                      r"|\d{1,2}\s*月\s*\d{1,2}\s*日")
+TIME_WORDS = ("今天", "今日", "明天", "明日", "昨天", "昨日", "现在", "目前", "最新", "实时")
+
+
+def _simplify(query):
+    """去掉日期/时间词，留实体 + 限定词。"""
+    text = DATE_PAT.sub(" ", query)
+    for word in TIME_WORDS:
+        text = text.replace(word, " ")
+    text = re.sub(r"\s+", " ", text).strip(" ，,、:：")
+    return text
+
+
+def _scoring_terms(queries):
+    """重排/覆盖率用的词：先去掉日期与"今天/最新"，再切词。
+
+    日期和纯数字会把覆盖率的账做假（"2025年12月31日"里也有 12、4），
+    真正该看的是实体与限定词命中没命中。
+    """
+    cleaned = [_simplify(q) for q in queries]
+    return net.query_terms(" ".join(x for x in cleaned if x))
+
 
 def _run_one(fn, query, per_query, ctx):
     """一个查询抓一组候选；异常各自记下，不让一条查询拖垮整轮。"""
@@ -187,6 +217,29 @@ def run(store, args, ctx=None):
                     errors.append("%s -> %s" % (q, err))
 
     merged = net.dedupe([it for group in groups for it in group])
+
+    # 两种情况都补搜一次简化查询：真 0 命中，或命中了但关键词覆盖不到一半
+    # （bing 常把限定词丢掉、只认第一个实体，于是"2026年12月4日 天津 天气"回一堆 2026 年大事）。
+    auto_simplified = ""
+    if net.cfg_bool(ctx, "SEARCH_AUTO_SIMPLIFY", True):
+        simple = _simplify(query)
+        if simple and simple != query:
+            want = not merged
+            if merged:
+                probe = _scoring_terms(queries)
+                blob = " ".join("%s %s" % (it["title"], it["snippet"])
+                                for it in merged).lower()
+                got = sum(1 for t in probe if t in blob)
+                want = bool(probe) and got / len(probe) < 0.5
+            if want:
+                simple_items, simple_err = _run_one(fn, simple, per_query, ctx)
+                if simple_items:
+                    merged = net.dedupe(merged + simple_items)
+                    queries.append(simple)
+                    auto_simplified = simple
+                elif simple_err:
+                    errors.append("%s -> %s" % (simple, simple_err))
+
     if not merged:
         detail = ("; ".join(errors)) if errors else "no candidate"
         return ("[web_search %s] q=%r -> 0 hit(s). %s\n"
@@ -194,11 +247,11 @@ def run(store, args, ctx=None):
                 % (provider, query, detail))[:400]
 
     if net.cfg_bool(ctx, "WEB_RERANK", True):
-        merged = net.rank_items(merged, net.query_terms(" ".join(queries)))
+        merged = net.rank_items(merged, _scoring_terms(queries))
     picked = merged[:count]
 
     # 关键词覆盖率：低就别让模型误以为"搜到了"
-    terms = net.query_terms(" ".join(queries))
+    terms = _scoring_terms(queries)
     covered = 0
     if terms:
         blob = " ".join("%s %s" % (it["title"], it["snippet"]) for it in picked).lower()
@@ -207,6 +260,8 @@ def run(store, args, ctx=None):
 
     lines = ["[web_search %s] %d query -> %d candidate -> %d hit"
              % (provider, len(queries), len(merged), len(picked))]
+    if auto_simplified:
+        lines.append("(关键词没覆盖到，自动去掉日期/时间词补搜: %r)" % auto_simplified)
     if len(queries) > 1:
         lines.append("Q: " + " | ".join(queries))
     for item in picked:
