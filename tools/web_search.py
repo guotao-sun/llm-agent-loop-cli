@@ -147,15 +147,29 @@ PROVIDERS = {"bing": _bing, "tavily": _tavily, "bocha": _bocha,
 DATE_PAT = re.compile(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d{1,2}-\d{1,2}"
                       r"|\d{1,2}\s*月\s*\d{1,2}\s*日")
 TIME_WORDS = ("今天", "今日", "明天", "明日", "昨天", "昨日", "现在", "目前", "最新", "实时")
+QUESTION_WORDS = ("怎么样", "如何", "是什么", "什么", "多少", "几度", "查一下", "查查")
 
 
 def _simplify(query):
-    """去掉日期/时间词，留实体 + 限定词。"""
+    """去掉日期/时间/问句词，留实体 + 限定词。"""
     text = DATE_PAT.sub(" ", query)
-    for word in TIME_WORDS:
+    for word in TIME_WORDS + QUESTION_WORDS:
         text = text.replace(word, " ")
     text = re.sub(r"\s+", " ", text).strip(" ，,、:：")
     return text
+
+
+# 只剩这类词说明问题本身没说清对象（"今天天气怎么样"去掉修饰就剩"天气"），
+# 搜出去也只会拿到一堆门户首页。这种时候该问用户，不是硬搜。
+VAGUE_WORDS = ("天气", "新闻", "价格", "汇率", "股价", "比分", "热搜", "头条", "预报")
+
+
+def _too_vague(simple):
+    """每个词都是泛词才算空泛；'天津 天气' 有实体，不算。"""
+    words = [w for w in re.split(r"[ ,，、]+", simple) if w]
+    if not words:
+        return True
+    return all(w in VAGUE_WORDS or w.startswith("天气") for w in words)
 
 
 def _scoring_terms(queries):
@@ -184,6 +198,13 @@ def run(store, args, ctx=None):
         return "[error] query is empty"
     count = args.get("count") or net.cfg_int(ctx, "SEARCH_COUNT", 5)
     count = max(1, min(int(count), MAX_COUNT))
+
+    # 只有泛词的查询直接劝返：省一次无用请求，也免得模型以为"搜过了"
+    bare = _simplify(query) or query
+    if _too_vague(bare):
+        return ("[web_search skipped] 查询只剩泛词 %r，没有城市/型号/事件这类对象，搜了也是门户首页。\n"
+                "请先问用户要具体对象（哪个城市？哪个型号？），拿到后再搜；"
+                "不要回复“正在查询/请稍候”。" % bare)[:400]
 
     # 扇出：主查询 + 可选补充查询，去重，最多 SEARCH_MAX_QUERIES 条
     queries = [query]
@@ -243,7 +264,9 @@ def run(store, args, ctx=None):
     if not merged:
         detail = ("; ".join(errors)) if errors else "no candidate"
         return ("[web_search %s] q=%r -> 0 hit(s). %s\n"
-                "换关键词（中英各试一次 / 加 site: 限定）再搜，不要硬凑 count。"
+                "现在就再调一次 web_search：换措辞、加 site:、中英各一条一起放进 queries；"
+                "如果问题本身缺关键限定（比如没说哪个城市），直接问用户，别再搜。"
+                "不要只回一句“稍后再搜/请稍候”。"
                 % (provider, query, detail))[:400]
 
     if net.cfg_bool(ctx, "WEB_RERANK", True):

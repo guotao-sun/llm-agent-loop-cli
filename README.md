@@ -107,7 +107,8 @@ llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提
    （`WEB_CITATION_CHECK=true`，只重试一次）
 6. **兜底补搜**：0 命中、或命中了但关键词覆盖不到一半（bing 常把限定词丢掉、只认第一个实体，
    于是"2026年12月4日 天津 天气"回一堆 2026 年大事），自动去掉日期与"今天/最新"这类词再搜一次，
-   合并后重新打分（`SEARCH_AUTO_SIMPLIFY=true`）
+   合并后重新打分（`SEARCH_AUTO_SIMPLIFY=true`）。查询只剩"天气""新闻"这类泛词时直接劝返，
+   让模型先问用户要城市/型号，而不是拿门户首页硬答
 7. **联网纪律**：`agent` 模式下 system 里写死一段：时效性事实第 1 步就搜、0 条换词再搜
    （最多两次）、不许说"无法访问网络/未来"。只在真的装了 `web_search` 时注入，
    关掉用 `WEB_TOOL_HINT=false`
