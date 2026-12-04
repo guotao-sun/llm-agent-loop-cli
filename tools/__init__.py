@@ -20,6 +20,8 @@ MODULES = [
     "read_file",
     "write_file",
     "load_skill",
+    "web_search",
+    "fetch_url",
 ]
 
 

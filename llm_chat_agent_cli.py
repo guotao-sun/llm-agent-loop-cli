@@ -146,6 +146,26 @@ FS_WRITE_MODE=ask
 FS_WRITE_EXTS=.md,.txt,.json,.py,.csv,.log,.html,.yml,.yaml
 # 覆盖已有文件前是否备份到 FS_ROOT/.backups/
 FS_BACKUP=true
+
+# 联网搜索后端：bing（默认，抓结果页、不用密钥）| tavily | bocha | serper | searxng
+SEARCH_PROVIDER=bing
+# 要密钥的 provider 填这里；留空则读环境变量 SEARCH_API_KEY_ENV
+SEARCH_API_KEY=
+SEARCH_API_KEY_ENV=WEB_SEARCH_API_KEY
+# provider=searxng 时的实例地址，如 http://127.0.0.1:8888
+SEARXNG_URL=
+# 一次返回几条：TOOL_RESULT_MAX_CHARS 只有 1200，5 条差不多占满
+SEARCH_COUNT=5
+# 搜索请求超时（秒）
+SEARCH_TIMEOUT=20
+# 抓网页：正文上限（字符）、下载上限（字节）、超时（秒）
+WEB_FETCH_MAX_CHARS=20000
+WEB_FETCH_MAX_BYTES=524288
+WEB_FETCH_TIMEOUT=20
+# 是否允许抓内网/回环地址（默认 false：别让网页内容把请求引到本机服务上）
+WEB_FETCH_ALLOW_PRIVATE=false
+# TLS 证书校验：默认开着；公司代理/自签证书环境可改 true 放行（有中间人风险，自己判断）
+WEB_TLS_INSECURE=false
 """
 
 # ---------------------------------------------------------------- 配置
@@ -214,6 +234,17 @@ NEW_KEYS = [
     ("FS_WRITE_MODE", "ask", "写文件前：ask=询问；allow=直接写；deny=拒绝"),
     ("FS_WRITE_EXTS", ".md,.txt,.json,.py,.csv,.log,.html,.yml,.yaml", "允许写的扩展名"),
     ("FS_BACKUP", "true", "覆盖前是否备份到 FS_ROOT/.backups/"),
+    ("SEARCH_PROVIDER", "bing", "联网搜索后端：bing（免密钥）| tavily | bocha | serper | searxng"),
+    ("SEARCH_API_KEY", "", "要密钥的搜索后端用这个键，留空则读环境变量"),
+    ("SEARCH_API_KEY_ENV", "WEB_SEARCH_API_KEY", "读环境变量时的变量名"),
+    ("SEARXNG_URL", "", "provider=searxng 时的实例地址"),
+    ("SEARCH_COUNT", "5", "一次搜索返回几条结果"),
+    ("SEARCH_TIMEOUT", "20", "搜索请求超时（秒）"),
+    ("WEB_FETCH_MAX_CHARS", "20000", "抓页正文上限（字符）"),
+    ("WEB_FETCH_MAX_BYTES", "524288", "抓页下载上限（字节）"),
+    ("WEB_FETCH_TIMEOUT", "20", "抓页超时（秒）"),
+    ("WEB_FETCH_ALLOW_PRIVATE", "false", "是否允许抓内网/回环地址（默认 false）"),
+    ("WEB_TLS_INSECURE", "false", "TLS 证书校验；代理/自签环境才需要设 true"),
 ]
 
 

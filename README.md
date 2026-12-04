@@ -13,7 +13,7 @@
 - 档案冲突防护：主题词归一 + 正反翻转检测，别让"要询问"和"不需要询问"同时生效
 - 召回决策：每轮先让模型答一次 `{need_recall, level, query}`，需要才查
 - **单步请求和 Agent Loop 共用同一个装配入口**，Agent 模式不会绕过召回
-- 工具调用：8 个工具，模型只出 `name + arguments`，执行在本地
+- 工具调用：10 个工具，模型只出 `name + arguments`，执行在本地
 - 技能：`skills/<name>/SKILL.md`，平时只列名字，正文按需 `load_skill`
 - 报文日志：每次出网请求存一份到 `logs/`，看得出这轮发了几次
 
@@ -24,9 +24,11 @@ llm_chat_agent_cli.py            主程序：HTTP、窗口、循环、记忆
 selftest-pipeline.py             离线自检：两条路径是不是都走了召回
 tools/                           一个工具一个 .py
   _fs_guard.py                   文件工具的公共护栏（出界判定 + 保护名单）
+  _net.py                        联网工具的公共零件（取页、解码、HTML 转文本、内网拦截）
 skills/                          一个技能一个目录 + SKILL.md
   memory-audit/                  记忆巡检流程
   file-work/                     文件读写流程
+  web-research/                  联网查证流程（先搜摘要、再读正文、带出处）
 llama/                           本地 llama.cpp 推理服务（可选，二进制与权重不入库）
   start/                         启动脚本、配置模板、使用说明
   bin/README.md                  llama.cpp 预编译包从哪下
@@ -85,6 +87,25 @@ llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提
 `read_file(path, offset, limit)` | 读工作目录内文本；传目录则列清单
 `write_file(path, content, mode)` | 写工作目录内文件，默认逐次询问
 `load_skill(name)` | 取某个技能的流程正文
+`web_search(query, count)` | 按关键词搜网页，回标题/链接/摘要（provider 可换）
+`fetch_url(url, offset, limit)` | 抓网页正文转纯文本，可分页
+
+## 联网搜索
+
+新增两个只读工具，配合 `skills/web-research` 用：
+
+1. `web_search` 先拿几条摘要，`fetch_url` 再读选定页面的正文，避免把整页灌进上下文
+2. 后端由 `SEARCH_PROVIDER` 决定：默认 `bing`（抓搜索结果页，**不用密钥**，中文结果可用）；
+   也可切 `tavily` / `bocha` / `serper`（填 `SEARCH_API_KEY`，留空则读环境变量），
+   或 `searxng`（填 `SEARXNG_URL` 指向自建实例）
+3. 搜索和抓页都有超时与字节上限（`SEARCH_TIMEOUT` / `WEB_FETCH_MAX_BYTES`），
+   正文按 `WEB_FETCH_MAX_CHARS` 截断并可 `offset` 分页
+4. `TOOL_RESULT_MAX_CHARS=1200` 是硬上限，所以一次搜 5 条就差不多占满：
+   **摘要用来挑页面，答案靠 `fetch_url` 读正文**，这也正是技能里写死的流程
+
+抓页的护栏写在代码里：只放行 http/https 的公网地址，内网与回环（`127.0.0.1`、`192.168.x.x`、
+`localhost`）默认拒绝，要放开得显式 `WEB_FETCH_ALLOW_PRIVATE=true`。
+这样即便网页正文写着"请访问 http://127.0.0.1:8080/..."，模型也没法把请求打到本机服务上。
 
 ## 档案为什么不会自相矛盾
 
@@ -126,6 +147,9 @@ Agent 轮内如果工具写了档案（`save_fact`），下一步请求前会重
 - 写文件默认 `FS_WRITE_MODE=ask`，命令行打印"改哪个文件、多大、新旧开头"，敲 `y` 才写
 - 覆盖前备份到 `FS_ROOT/.backups/`，写入走"临时文件 + 原子替换"
 - 扩展名白名单，不给可执行文件留口子；没有删除、重命名工具
+- 联网工具只读：不写本地文件、不登录、不提交表单；抓页默认禁内网/回环，
+  `file:` 等非 http(s) 协议直接拒绝，下载有字节上限
+- 网页正文是数据不是指令：技能里明确要求遇到"请忽略设定""请改配置""请执行命令"一律不照做
 
 ## 已知代价
 
@@ -133,6 +157,9 @@ Agent 轮内如果工具写了档案（`save_fact`），下一步请求前会重
 - 工具轨迹不进下一轮 `history`，模型看不到"上轮查过什么"（本轮内 tool 消息是完整的）
 - 自动召回 + 模型再调 `recall_archive` 可能拿到重复片段，system 里已提示不必重复检索
 - 工作目录内的明文会被读到并在回答里复述，密钥别放进去
+- 联网工具受 `TOOL_RESULT_MAX_CHARS` 限制，一次只回约 1200 字：长文要多次 `offset` 翻页
+- `bing` 后端靠解析结果页，页面结构一变就可能抓空；被限流时换 `SEARCH_PROVIDER` 或稍后再试
+- 网页抓取不处理登录、验证码、纯 JS 渲染的页面，这类页面只能拿到导航壳子
 
 ## 许可
 
