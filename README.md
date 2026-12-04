@@ -27,6 +27,10 @@ tools/                           一个工具一个 .py
 skills/                          一个技能一个目录 + SKILL.md
   memory-audit/                  记忆巡检流程
   file-work/                     文件读写流程
+llama/                           本地 llama.cpp 推理服务（可选，二进制与权重不入库）
+  start/                         启动脚本、配置模板、使用说明
+  bin/README.md                  llama.cpp 预编译包从哪下
+  models/README.md               GGUF 模型从哪下
 ```
 
 ## 跑起来
@@ -38,6 +42,36 @@ skills/                          一个技能一个目录 + SKILL.md
 5. `python -X utf8 selftest-pipeline.py` 跑离线自检：不联网、不烧 token，只验装配链
 
 常见命令：`/help` `/tools` `/skills` `/trace` `/profile` `/fs` `/agent on|off`
+
+## 本地 llama.cpp 服务（可选）
+
+和上面的 Agent Demo 无关，是同一台机器上另起的一个本地推理服务，用来跑离线 GGUF 模型
+（默认 Qwen2.5-7B-Instruct Q4_K_M），对外暴露 OpenAI 兼容接口，供任何客户端调用。
+
+**准备**（一次性）：
+
+1. 去 `ggml-org/llama.cpp` 的 releases 页下 `llama-bXXXXX-bin-win-cuda-12.4-x64.zip`
+   和对应的 `cudart-...zip`，解压到 `llama/bin`（**必须 cuda-12.x，Pascal 卡不支持 cuda-13**）
+2. GGUF 权重下到 `llama/models`（分片模型两个文件都要，`MODEL_PATH` 只填第 1 片）
+
+详见 [`llama/bin/README.md`](llama/bin/README.md) 与 [`llama/models/README.md`](llama/models/README.md)。
+
+**启停**：
+
+```bat
+llama\start\start.bat      :: 后台启动，日志写 llama\start\llama-server.log
+llama\start\stop.bat       :: 结束 llama-server.exe（权限不足会自动提权）
+```
+
+**调用**：
+
+- Web 页面：`http://127.0.0.1:8080`
+- OpenAI 兼容：Base URL `http://127.0.0.1:8080/v1`，模型名 `qwen25-7b-q4`，密钥留空（除非启动时加了 `--api-key`）
+- 局域网其它设备：`http://<本机IP>:8080`，需先放行防火墙 TCP 8080
+
+参数（上下文长度、KV 量化、显存与并发）都在 `llama/start/llama-server_config.txt`，
+细节见 [`llama/start/llama-cpp-usage.md`](llama/start/llama-cpp-usage.md)。
+
 
 ## 工具
 

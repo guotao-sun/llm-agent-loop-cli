@@ -23,3 +23,12 @@ dist/
 .DS_Store
 Thumbs.db
 *.swp
+
+# llama.cpp 本地二进制与模型权重不入库，只保留目录说明文件
+llama/bin/*
+!llama/bin/README.md
+llama/models/*
+!llama/models/README.md
+
+# 运行日志
+llama/start/*.log
